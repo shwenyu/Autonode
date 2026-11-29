@@ -93,6 +93,13 @@ Clash Verge / ClashX / Stash / Clash for Windows / mihomo —— 通过 `externa
 - 绑定为 Autonode 的 AI 通道：保守档位、验证 `chatgpt.com`、排除 `香港/直连/5x`
 - 首次运行且订阅无 AI 分组时自动准备
 
+## 全分组健康巡检
+
+- 默认每 5 分钟检查**所有分组**（含订阅自带分组）当前指向的节点
+- 连续两次探测失败才判定失效，避免误切
+- 失效时自动切到「♻️ 手动选择节点」或任一存活节点
+- 手动触发：`POST /api/health/patrol`
+
 ## 选优控制
 
 每个分组可设置：

@@ -40,7 +40,7 @@ import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.0.13"
+VERSION = "3.0.14"
 
 BASE_DIR = os.path.expanduser("~/.config/autonode")
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
@@ -318,6 +318,8 @@ DEFAULT_CONFIG = {
     "region_overrides": {},
     "sub_health": {},
     "sub_poll_interval": 600,
+    "health_patrol": True,
+    "health_patrol_interval": 300,
     "vpn_interval": 60,
     "routes": [],
 }
@@ -1445,6 +1447,90 @@ def sync_subscription(engine):
                "retargeted": retargeted})
     log("[订阅] %s：恢复绑定 %d 个分组、%d 条规则（迁移失效目标 %d 条）"
         % (cur, changed, len(new_routes), retargeted))
+
+
+LEAF_TYPES = ("Shadowsocks", "ShadowsocksR", "Vmess", "Vless", "Trojan", "Hysteria",
+              "Hysteria2", "Tuic", "WireGuard", "Snell", "Mieru", "Socks5", "Http",
+              "SS", "VMess", "VLESS", "Trojan-go")
+
+
+def patrol_once(engine):
+    """执行一次巡检，返回修复列表。"""
+    ctx = controller_ctx(engine.cfg)
+    if not (ctx.get("unix") or ctx.get("host")):
+        return []
+    proxies = api(ctx, "GET", "/proxies", timeout=10).get("proxies", {})
+    if not proxies:
+        return []
+    managed = {g.get("group") for g in engine.cfg.get("groups") or []}
+    cache = {}
+
+    def alive(name):
+        if name in cache:
+            return cache[name]
+        p = proxies.get(name) or {}
+        if p.get("type") not in LEAF_TYPES:
+            cache[name] = True
+            return True
+        ok = bool(probe_delay(ctx, name, "https://www.gstatic.com/generate_204", 4000))
+        if not ok:
+            time.sleep(1.2)
+            ok = bool(probe_delay(ctx, name, "https://www.gstatic.com/generate_204", 4000))
+        cache[name] = ok
+        return ok
+
+    ref = ""
+    cand = proxies.get("♻️ 手动选择节点") or {}
+    if cand and cand.get("type") in LEAF_TYPES:
+        if alive("♻️ 手动选择节点"):
+            ref = "♻️ 手动选择节点"
+    elif cand.get("now") and alive(cand["now"]):
+        ref = "♻️ 手动选择节点"
+    if not ref:
+        for n, p in proxies.items():
+            if p.get("type") in LEAF_TYPES and alive(n):
+                ref = n
+                break
+    if not ref:
+        return []
+
+    fixed = []
+    for name, info in proxies.items():
+        if info.get("type") not in ("Selector", "URLTest", "Fallback", "LoadBalance"):
+            continue
+        if name.upper() == "GLOBAL" or name in managed or name == ref:
+            continue
+        now = info.get("now") or ""
+        if not now or now.upper() in ("DIRECT", "REJECT") or now == name:
+            continue
+        if alive(now):
+            continue
+        try:
+            api(ctx, "PUT", "/proxies/%s" % urllib.parse.quote(name, safe=""),
+                {"name": ref}, timeout=8)
+            fixed.append([name, now, ref])
+        except Exception:
+            continue
+    if fixed:
+        for f in fixed:
+            log("[巡检] %s 的节点 %s 不可用 → 改为 %s" % tuple(f))
+        record_op("health", "patrol", {"fixed": fixed})
+    return fixed
+
+
+def health_patrol(engine):
+    time.sleep(20)
+    while True:
+        try:
+            if engine.cfg.get("health_patrol", True):
+                patrol_once(engine)
+        except Exception:
+            pass
+        try:
+            interval = max(120, int(engine.cfg.get("health_patrol_interval", 300)))
+        except Exception:
+            interval = 300
+        time.sleep(interval)
 
 
 def build_runtime(engine):
@@ -5565,6 +5651,14 @@ class Handler(BaseHTTPRequestHandler):
             log("创建分组 %s（成员 %d 个），等待内核重启" % (name, len(members)))
             return self._send(200, json.dumps({"ok": True, "file": written, "restarting": True},
                                               ensure_ascii=False))
+        if path == "/api/health/patrol":
+            try:
+                fixed = patrol_once(self.engine)
+                return self._send(200, json.dumps({"ok": True, "fixed": fixed},
+                                                  ensure_ascii=False))
+            except Exception as exc:
+                return self._send(200, json.dumps({"ok": False, "error": str(exc)},
+                                                  ensure_ascii=False))
         if path == "/api/groups/ensure-ai":
             res = create_ai_client_group(self.engine)
             return self._send(200, json.dumps(res, ensure_ascii=False))
@@ -5785,6 +5879,7 @@ def main(argv):
         threading.Thread(target=vpn_watchdog, args=(engine,), daemon=True).start()
         threading.Thread(target=sub_poller, args=(engine,), daemon=True).start()
         threading.Thread(target=traffic_sampler, args=(engine,), daemon=True).start()
+        threading.Thread(target=health_patrol, args=(engine,), daemon=True).start()
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
