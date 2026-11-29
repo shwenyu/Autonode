@@ -93,6 +93,12 @@ Clash Verge / ClashX / Stash / Clash for Windows / mihomo —— 通过 `externa
 - 绑定为 Autonode 的 AI 通道：保守档位、验证 `chatgpt.com`、排除 `香港/直连/5x`
 - 首次运行且订阅无 AI 分组时自动准备
 
+## 代理启动器
+
+连接与应用页 → 代理启动器 → 选择应用 → 生成。
+
+生成的 `~/Applications/<名称> 代理.app` 会先设置代理环境变量再启动目标应用，适合不读取系统代理的程序。
+
 ## 全分组健康巡检
 
 - 默认每 5 分钟检查**所有分组**（含订阅自带分组）当前指向的节点

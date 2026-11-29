@@ -1533,6 +1533,75 @@ def health_patrol(engine):
         time.sleep(interval)
 
 
+def _app_executable(app_path):
+    import plistlib
+    info = os.path.join(app_path, "Contents", "Info.plist")
+    try:
+        with open(info, "rb") as fh:
+            data = plistlib.load(fh)
+        exe = data.get("CFBundleExecutable") or ""
+        if exe:
+            full = os.path.join(app_path, "Contents", "MacOS", exe)
+            if os.path.exists(full):
+                return full
+    except Exception:
+        pass
+    macos = os.path.join(app_path, "Contents", "MacOS")
+    if os.path.isdir(macos):
+        for n in sorted(os.listdir(macos)):
+            full = os.path.join(macos, n)
+            if os.path.isfile(full) and os.access(full, os.X_OK):
+                return full
+    return ""
+
+
+def create_proxy_launcher(engine, app_path, name=""):
+    if not IS_MAC:
+        return {"ok": False, "error": "仅支持 macOS"}
+    app_path = os.path.abspath(os.path.expanduser(app_path or ""))
+    if not os.path.isdir(app_path) or not app_path.endswith(".app"):
+        return {"ok": False, "error": "请给出 .app 的完整路径"}
+    exe = _app_executable(app_path)
+    if not exe:
+        return {"ok": False, "error": "找不到可执行文件"}
+    base = name.strip() or os.path.splitext(os.path.basename(app_path))[0]
+    out_dir = os.path.expanduser("~/Applications")
+    os.makedirs(out_dir, exist_ok=True)
+    bundle = os.path.join(out_dir, "%s 代理.app" % base)
+    macos = os.path.join(bundle, "Contents", "MacOS")
+    os.makedirs(macos, exist_ok=True)
+    port = int(engine.cfg.get("port_proxy") or 7897)
+    script = """#!/bin/bash
+export HTTP_PROXY="http://127.0.0.1:{port}"
+export HTTPS_PROXY="http://127.0.0.1:{port}"
+export ALL_PROXY="socks5://127.0.0.1:{port}"
+export NO_PROXY="127.0.0.1,localhost,::1,*.local"
+exec "{exe}" "$@"
+""".format(port=port, exe=exe)
+    launcher = os.path.join(macos, "launcher")
+    with open(launcher, "w", encoding="utf-8") as fh:
+        fh.write(script)
+    os.chmod(launcher, 0o755)
+    info = os.path.join(bundle, "Contents", "Info.plist")
+    plist = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>%s 代理</string>
+  <key>CFBundleIdentifier</key><string>local.autonode.launcher.%s</string>
+  <key>CFBundleExecutable</key><string>launcher</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+</dict></plist>
+""" % (base, abs(hash(base + exe)))
+    with open(info, "w", encoding="utf-8") as fh:
+        fh.write(plist)
+    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", bundle], capture_output=True)
+    record_op("launcher", "created", {"app": app_path, "bundle": bundle})
+    log("[启动器] %s → %s" % (app_path, bundle))
+    return {"ok": True, "bundle": bundle, "executable": exe, "proxy": port}
+
+
 def build_runtime(engine):
     """统一运行快照：订阅、内核、TUN、分组当前选择、能力与新鲜度。"""
     sync_subscription(engine)
@@ -3390,6 +3459,16 @@ pre{background:#f7f8fa;border-radius:10px;padding:14px;max-height:60vh;overflow:
 </section>
 
 <section id="sec-apps" hidden>
+  <div class="card">
+    <h2>代理启动器</h2>
+    <div class="row" style="margin-top:10px">
+      <select id="lk-app" style="width:260px"></select>
+      <button class="primary" id="lk-create">生成启动器</button>
+      <span class="muted" id="lk-msg"></span>
+    </div>
+    <div id="lk-result" style="margin-top:10px"></div>
+  </div>
+
   <div class="kpis">
     <div class="kpi"><div class="klabel">活跃应用</div><div class="kval" id="k-apps">–</div><div class="kfoot">当前有连接</div></div>
     <div class="kpi"><div class="klabel">连接总数</div><div class="kval" id="k-conns">–</div><div class="kfoot">内核活动连接</div></div>
@@ -3592,7 +3671,7 @@ document.querySelectorAll('[data-nav]').forEach(function(b){
     if(NAV==='vpn') loadVpns();
     if(NAV==='sub') loadSubs();
     if(NAV==='tun'){ loadTun(); loadRoutes(); }
-    if(NAV==='apps'){ loadRoutes(); loadApps(); }
+    if(NAV==='apps'){ loadRoutes(); loadApps(); loadLauncherApps(); }
     if(NAV==='path'){ loadOverview(); }
   };
 });
@@ -3725,6 +3804,43 @@ function renderProcRules(){
       + '<td><button data-procdel="'+idx+'">删</button></td></tr>';
   }).join('') || '<tr><td colspan="3" class="muted">还没有进程规则</td></tr>';
 }
+
+function loadLauncherApps(){
+  var sel = el('lk-app');
+  if(!sel) return;
+  get('/api/launcher/apps').then(function(d){
+    sel.innerHTML = ((d && d.apps) || []).map(function(p){
+      var q = String(p).replace(/&/g,'&amp;').replace(/"/g,'&quot;');
+      var nm = p.split('/').pop().replace(/\.app$/,'');
+      return '<option value="'+q+'">'+esc(nm)+'</option>';
+    }).join('');
+  }).catch(function(){});
+}
+
+if(el('lk-create')) el('lk-create').onclick = function(){
+  var app = el('lk-app') ? el('lk-app').value : '';
+  if(!app){ el('lk-msg').textContent = '先选一个应用'; return; }
+  el('lk-msg').textContent = '生成中…';
+  post('/api/launcher/create', {app: app}).then(function(r){
+    if(!r || !r.ok){ el('lk-msg').textContent = '失败：' + ((r && r.error) || ''); return; }
+    el('lk-msg').textContent = '已生成';
+    var q = String(r.bundle).replace(/&/g,'&amp;').replace(/"/g,'&quot;');
+    el('lk-result').innerHTML = '<div class="muted" style="font-size:12px">' + esc(r.bundle) + '</div>'
+      + '<div class="row" style="margin-top:8px"><button data-lk-open="'+q+'">打开</button>'
+      + '<span class="muted" style="font-size:11.5px">启动时会带上 HTTP_PROXY/HTTPS_PROXY/ALL_PROXY</span></div>';
+  });
+};
+
+document.addEventListener('click', function(e){
+  var t = e.target;
+  if(!t || !t.closest) return;
+  var b = t.closest('button[data-lk-open]');
+  if(b){
+    post('/api/launcher/open', {bundle: b.dataset.lkOpen}).then(function(r){
+      if(r && r.ok) notify('已启动'); else notify('启动失败');
+    });
+  }
+});
 
 function loadApps(){
   get('/api/apps').then(function(d){
@@ -5438,6 +5554,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/presets/ai":
             return self._send(200, json.dumps({"ok": True, "domains": AI_DOMAINS},
                                               ensure_ascii=False))
+        if path == "/api/launcher/apps":
+            apps = []
+            for d in ("/Applications", os.path.expanduser("~/Applications")):
+                try:
+                    for n in sorted(os.listdir(d)):
+                        if n.endswith(".app") and not n.endswith(" 代理.app"):
+                            apps.append(os.path.join(d, n))
+                except OSError:
+                    pass
+            return self._send(200, json.dumps({"ok": True, "apps": apps}, ensure_ascii=False))
         if path == "/api/routes/history":
             hist = load_routes_history(10)
             return self._send(200, json.dumps({
@@ -5651,6 +5777,17 @@ class Handler(BaseHTTPRequestHandler):
             log("创建分组 %s（成员 %d 个），等待内核重启" % (name, len(members)))
             return self._send(200, json.dumps({"ok": True, "file": written, "restarting": True},
                                               ensure_ascii=False))
+        if path == "/api/launcher/create":
+            return self._send(200, json.dumps(create_proxy_launcher(
+                self.engine, str(payload.get("app") or ""),
+                str(payload.get("name") or "")), ensure_ascii=False))
+        if path == "/api/launcher/open":
+            bundle = str(payload.get("bundle") or "")
+            if not os.path.isdir(bundle):
+                return self._send(404, json.dumps({"ok": False, "error": "启动器不存在"},
+                                                  ensure_ascii=False))
+            subprocess.run(["open", bundle], capture_output=True)
+            return self._send(200, json.dumps({"ok": True}, ensure_ascii=False))
         if path == "/api/health/patrol":
             try:
                 fixed = patrol_once(self.engine)
