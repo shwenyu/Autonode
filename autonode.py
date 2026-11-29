@@ -40,7 +40,7 @@ import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.0.12"
+VERSION = "3.0.13"
 
 BASE_DIR = os.path.expanduser("~/.config/autonode")
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
@@ -2451,7 +2451,11 @@ def run_group(engine, g, dry_run=False, runner=None):
         if total_nodes <= 2:
             floor = 1
     current_dead = current_ms is None
-    if len(candidates) < floor and not (current_dead and candidates):
+    # 钉住的节点可以绕过最小可用数量限制（活跃池很小的时候也要能切过去）
+    _pin = (g.get("pinned_node") or "").strip()
+    _pin_cand = any(c["name"] == _pin for c in candidates) if _pin else False
+    _pin_pending = bool(_pin and current != _pin and _pin_cand)
+    if len(candidates) < floor and not (current_dead and candidates) and not _pin_pending:
         msg = "可用节点仅 %d 个（阈值 %d，共 %d），不切换" % (
             len(candidates), floor, total_nodes or len(candidates))
         if not candidates and stats.get("all"):
