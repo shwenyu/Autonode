@@ -40,7 +40,7 @@ import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.0.11"
+VERSION = "3.0.12"
 
 BASE_DIR = os.path.expanduser("~/.config/autonode")
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
@@ -4604,9 +4604,13 @@ function fillGroupForm(card, g){
 function renderGroups(s){
   var box = el('gcards');
   var html = s.groups.map(groupCard).join('');
-  if(box.dataset.sig !== s.groups.map(function(g){return g.id+g.label;}).join('|')){
+  var __sig = s.groups.map(function(g){
+    return g.id + g.label + '|' + (g.invalid?'1':'0') + (g.config.enabled?'1':'0')
+      + '|' + (g.config.pinned_node||'');
+  }).join(';');
+  if(box.dataset.sig !== __sig){
     box.innerHTML = html;
-    box.dataset.sig = s.groups.map(function(g){return g.id+g.label;}).join('|');
+    box.dataset.sig = __sig;
     s.groups.forEach(function(g){
       var card = box.querySelector('[data-gid="'+g.id+'"]');
       fillGroupForm(card, g);
@@ -4617,6 +4621,8 @@ function renderGroups(s){
     });
   }
 }
+
+var NODES_CACHE = {};
 
 function updateGroups(s){
   s.groups.forEach(function(g){
@@ -4638,10 +4644,38 @@ function updateGroups(s){
     var m = map[d.action]||['-',''];
     card.querySelector('[data-role="action"]').innerHTML = badge(m[0], m[1]);
     card.querySelector('[data-role="msg"]').textContent = d.message || '-';
-    var rows = (st.candidates||[]).map(function(c){
+    var latMap = {};
+    (st.candidates||[]).forEach(function(c){ latMap[c.name]=c; });
+    var cached = (NODES_CACHE[g.id] && NODES_CACHE[g.id].items) || null;
+    if(!cached || (Date.now() - (NODES_CACHE[g.id]||{}).t > 15000)){
+      get('/api/nodes?id='+encodeURIComponent(g.id)).then(function(nd){
+        if(nd && nd.items){ NODES_CACHE[g.id] = {t: Date.now(), items: nd.items}; updateGroups(STATUS); }
+      }).catch(function(){});
+    }
+    var merged = [];
+    var seenNames = {};
+    (cached || []).forEach(function(it){
+      var c = latMap[it.name] || null;
+      seenNames[it.name]=1;
+      merged.push({name: it.name, region: it.region, pinned: !!it.pinned,
+                   ms: c ? c.ms : null, verify_ms: c ? c.verify_ms : null});
+    });
+    (st.candidates||[]).forEach(function(c){
+      if(seenNames[c.name]) return;
+      merged.push({name: c.name, region: c.region, pinned: g.config.pinned_node===c.name,
+                   ms: c.ms, verify_ms: c.verify_ms});
+    });
+    merged.sort(function(a,b){
+      if(a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      var am = (a.ms==null?1e9:a.ms), bm = (b.ms==null?1e9:b.ms);
+      if(am !== bm) return am - bm;
+      return a.name.localeCompare(b.name);
+    });
+    var rows = merged.map(function(c){
       var q = c.name.replace(/"/g,'&quot;');
       var pinTag = (g.config.pinned_node === c.name) ? ' <span class="badge">钉住</span>' : '';
-      return '<tr><td class="mono">'+esc(c.name)+pinTag+'</td><td>'+esc(c.region)+'</td><td>'+c.ms+' ms</td><td>'
+      var msTxt = (c.ms === null || c.ms === undefined) ? '<span class="muted">未测</span>' : (c.ms+' ms');
+      return '<tr><td class="mono">'+esc(c.name)+pinTag+'</td><td>'+esc(c.region)+'</td><td>'+msTxt+'</td><td>'
         + (c.verify_ms? c.verify_ms+' ms':'-') + '</td>'
         + '<td><button data-act="switch" data-node="'+q+'">切换</button></td></tr>';
     }).join('');
@@ -5200,8 +5234,14 @@ class Handler(BaseHTTPRequestHandler):
             all_nodes = data.get("all") or []
             nodes = [n for n in all_nodes if is_node(n)]
             matched = [n for n in nodes if region_priority(n, runner.cfg["regions"]) is not None]
+            pinned = (runner.cfg.get("pinned_node") or "").strip()
+            items = []
+            for n in nodes:
+                rp = region_priority(n, runner.cfg["regions"]) or \
+                     region_priority(n, REGION_CHOICES) or (999, "未知")
+                items.append({"name": n, "region": rp[1], "pinned": n == pinned})
             return self._send(200, json.dumps({
-                "now": data.get("now"), "nodes": nodes,
+                "now": data.get("now"), "nodes": nodes, "items": items,
                 "total": len(all_nodes), "real": len(nodes),
                 "matched": len(matched), "filtered": len(nodes) - len(matched),
             }, ensure_ascii=False))
