@@ -3281,9 +3281,6 @@ pre{background:#f7f8fa;border-radius:10px;padding:14px;max-height:60vh;overflow:
       <button class="navhead" data-toggle="observe">观察
         <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
       <div class="navsub">
-        <button data-nav="path">
-          <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2.2"/><circle cx="19" cy="12" r="2.2"/><path d="M7.2 12h9.6"/></svg>
-          流量路径</button>
         <button data-nav="apps">
           <svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M3.5 9h17"/></svg>
           连接与应用</button>
@@ -3420,28 +3417,18 @@ pre{background:#f7f8fa;border-radius:10px;padding:14px;max-height:60vh;overflow:
 
 <section id="sec-site" hidden>
   <div class="card">
-    <h2>站点诊断</h2>
-    <div class="row">
-      <select id="site-group" style="width:220px"></select>
-      <input id="site-url" placeholder="https://linkinghub.elsevier.com/" style="flex:1">
-      <button id="site-run">测试</button>
-    </div>
-    <div class="muted" id="site-msg" style="margin-top:8px">未运行</div>
-    <div class="muted" id="site-route" style="margin-top:4px;font-size:11.5px"></div>
-    <div id="site-res" style="margin-top:10px"></div>
-  </div>
-</section>
-
-<section id="sec-path" hidden>
-  <div class="card">
     <div class="row" style="justify-content:space-between">
-      <h2 style="margin:0">流量路径</h2>
-      <div class="row" style="gap:6px">
-        <input id="path-input" placeholder="域名、URL 或进程名，如 openai.com" style="width:260px">
-        <button class="primary" id="path-run">解析</button>
+      <h2 style="margin:0">诊断</h2>
+      <div class="row">
+        <select id="site-group" style="width:190px"></select>
+        <input id="site-url" placeholder="域名、URL 或进程名，如 openai.com" style="width:420px">
+        <button class="primary" id="site-run">解析并测试</button>
       </div>
     </div>
-    <div id="path-result" style="margin-top:14px"></div>
+    <div class="muted" id="site-route" style="margin-top:10px;font-size:12px"></div>
+    <div id="path-result" style="margin-top:8px"></div>
+    <div class="muted" id="site-msg" style="margin-top:12px">未运行</div>
+    <div id="site-res" style="margin-top:10px"></div>
   </div>
 
   <div class="card">
@@ -3457,6 +3444,8 @@ pre{background:#f7f8fa;border-radius:10px;padding:14px;max-height:60vh;overflow:
     </div>
   </div>
 </section>
+
+
 
 <section id="sec-apps" hidden>
   <div class="card">
@@ -3630,7 +3619,7 @@ pre{background:#f7f8fa;border-radius:10px;padding:14px;max-height:60vh;overflow:
 </div>
 <script>
 var STATUS=null, CTL={}, ROUTES=[], RT_TARGETS=[], SITE={}, NAV='overview';
-var TITLES = {overview:'概览', groups:'分组与选优', routes:'分流规则', sub:'订阅', site:'站点诊断', vpn:'系统 VPN', apps:'连接与应用', path:'流量路径', tun:'TUN'};
+var TITLES = {overview:'概览', groups:'分组与选优', routes:'分流规则', sub:'订阅', site:'站点诊断', vpn:'系统 VPN', apps:'连接与应用', tun:'TUN'};
 var PROVIDERS=[];
 
 function loadProviders(){
@@ -3664,7 +3653,7 @@ document.querySelectorAll('[data-nav]').forEach(function(b){
     var pt = el('pagetitle'); if(pt) pt.textContent = TITLES[NAV] || '';
     if(location.hash !== '#' + NAV){ try{ history.replaceState(null,'','#'+NAV); }catch(e){} }
     document.querySelectorAll('[data-nav]').forEach(function(x){ x.classList.toggle('on', x===b); });
-    ['overview','groups','routes','sub','site','vpn','apps','tun','path'].forEach(function(n){ el('sec-'+n).hidden = (n!==NAV); });
+    ['overview','groups','routes','sub','site','vpn','apps','tun'].forEach(function(n){ el('sec-'+n).hidden = (n!==NAV); });
     if(NAV==='overview') loadOverview();
     if(NAV==='routes'){ loadRoutes(); loadTun(); }
     if(NAV==='site' && STATUS) fillSiteGroups(STATUS);
@@ -3672,7 +3661,7 @@ document.querySelectorAll('[data-nav]').forEach(function(b){
     if(NAV==='sub') loadSubs();
     if(NAV==='tun'){ loadTun(); loadRoutes(); }
     if(NAV==='apps'){ loadRoutes(); loadApps(); loadLauncherApps(); }
-    if(NAV==='path'){ loadOverview(); }
+    if(NAV==='site'){ loadOverview(); }
   };
 });
 
@@ -4128,7 +4117,7 @@ function renderPath(d){
 }
 
 function runPath(){
-  var v = (el('path-input').value || '').trim();
+  var v = (el('site-url').value || '').trim();
   if(!v) return;
   el('path-result').innerHTML = '<span class="muted">解析中…</span>';
   get('/api/path?target=' + encodeURIComponent(v)).then(renderPath).catch(function(){
@@ -4136,14 +4125,14 @@ function runPath(){
   });
 }
 
-if(el('path-run')) el('path-run').onclick = runPath;
+
 
 document.addEventListener('click', function(e){
   var t = e.target;
   if(!t || !t.closest) return;
   var b = t.closest('button[data-path-suggest]');
-  if(b && el('path-input')){
-    el('path-input').value = b.dataset.pathSuggest;
+  if(b && el('site-url')){
+    el('site-url').value = b.dataset.pathSuggest;
     runPath();
   }
 });
@@ -4151,10 +4140,10 @@ document.addEventListener('click', function(e){
 (function(){
   try {
     var q = new URLSearchParams(location.search).get('target');
-    if(q && el('path-input')){ el('path-input').value = q; runPath(); }
+    if(q && el('site-url')){ el('site-url').value = q; runPath(); }
   } catch(e){}
 })();
-if(el('path-input')) el('path-input').onkeydown = function(e){ if(e.key === 'Enter') runPath(); };
+if(el('site-url')) el('site-url').onkeydown = function(e){ if(e.key === 'Enter') runPath(); };
 
 function loadOverview(){
   get('/api/overview').then(function(d){
@@ -5102,6 +5091,7 @@ function fillSiteGroups(s){
   if(cur) sel.value=cur;
 }
 el('site-run').onclick = function(){
+  runPath();
   var gid=el('site-group').value, u=(el('site-url').value||'').trim();
   if(!gid||!u){ el('site-msg').textContent='选分组 + 填网址'; return; }
   el('site-msg').textContent='测试中…'; el('site-res').innerHTML='';
