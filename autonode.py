@@ -1572,10 +1572,15 @@ def create_proxy_launcher(engine, app_path, name=""):
     os.makedirs(macos, exist_ok=True)
     port = int(engine.cfg.get("port_proxy") or 7897)
     script = """#!/bin/bash
+# 大小写都设置：部分程序（如 libcurl）只认小写
 export HTTP_PROXY="http://127.0.0.1:{port}"
 export HTTPS_PROXY="http://127.0.0.1:{port}"
 export ALL_PROXY="socks5://127.0.0.1:{port}"
 export NO_PROXY="127.0.0.1,localhost,::1,*.local"
+export http_proxy="$HTTP_PROXY"
+export https_proxy="$HTTPS_PROXY"
+export all_proxy="$ALL_PROXY"
+export no_proxy="$NO_PROXY"
 exec "{exe}" "$@"
 """.format(port=port, exe=exe)
     launcher = os.path.join(macos, "launcher")
@@ -2539,6 +2544,14 @@ def run_group(engine, g, dry_run=False, runner=None):
                candidates=[{k: v for k, v in c.items() if k != "priority"} for c in candidates[:40]],
                total=len(candidates))
 
+    # 钉住且已在该节点：严格保持不变，即使目标验证临时失败也不切换
+    _pin_strict = (g.get("pinned_node") or "").strip()
+    if _pin_strict and current == _pin_strict:
+        msg = "已钉住 %s，保持不变（不自动切换）" % _pin_strict
+        res.update(action="keep", message=msg, best=_pin_strict, best_ms=current_ms)
+        log("[%s] %s" % (g["label"], msg))
+        return res
+
     def _is_excluded(name):
         low = str(name or "").lower()
         return any(str(k).lower() in low
@@ -2556,6 +2569,23 @@ def run_group(engine, g, dry_run=False, runner=None):
         return res
 
     if flag == "verify-all-failed":
+        if _pin_strict:
+            # 钉住模式下目标验证失败也不换节点；若还没在钉住节点上就先切回去
+            if current != _pin_strict and any(c["name"] == _pin_strict for c in candidates):
+                try:
+                    api(ctx, "PUT", "/proxies/%s" % urllib.parse.quote(g["group"], safe=""),
+                        {"name": _pin_strict}, timeout=10)
+                    msg = "验证暂不通过，切回钉住节点 %s" % _pin_strict
+                    res.update(action="switch", message=msg, best=_pin_strict,
+                               current=_pin_strict)
+                    log("[%s] %s" % (g["label"], msg))
+                    return res
+                except Exception:
+                    pass
+            msg = "钉住节点 %s 验证暂不通过，保持 %s 不动" % (_pin_strict, current or "-")
+            res.update(action="skip", message=msg)
+            log("[%s] %s" % (g["label"], msg))
+            return res
         # 目标站点全都不通时，如果当前节点连基础测速都没响应，说明它已经死了，
         # 此时回退到基础延迟最好的节点，总比守着一个死节点强。
         if current_ms is None and candidates:
