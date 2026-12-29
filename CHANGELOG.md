@@ -1,5 +1,13 @@
 # 更新日志
 
+## 3.0.17
+
+### 新增
+
+- **节点日检**：每 6 小时逐个测试纳管分组的所有成员节点（用分组的目标验证地址），把可用数量、失败节点、延迟写入 `state/node_health.json`，并在日志输出 `[日检] 分组: 可用/总数`
+- 接口：`GET /api/monitor` 查看最近一次快照，`POST /api/monitor/run` 手动触发
+- 配置：`monitor_enabled`（默认 true）、`monitor_interval`（默认 21600 秒）
+
 ## 3.0.16
 
 ### 改进

@@ -40,7 +40,7 @@ import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.0.16"
+VERSION = "3.0.17"
 
 BASE_DIR = os.path.expanduser("~/.config/autonode")
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
@@ -320,6 +320,8 @@ DEFAULT_CONFIG = {
     "sub_poll_interval": 600,
     "health_patrol": True,
     "health_patrol_interval": 300,
+    "monitor_enabled": True,
+    "monitor_interval": 21600,
     "vpn_interval": 60,
     "routes": [],
 }
@@ -1605,6 +1607,76 @@ exec "{exe}" "$@"
     record_op("launcher", "created", {"app": app_path, "bundle": bundle})
     log("[启动器] %s → %s" % (app_path, bundle))
     return {"ok": True, "bundle": bundle, "executable": exe, "proxy": port}
+
+
+NODE_HEALTH_FILE = os.path.join(STATE_DIR, "node_health.json")
+
+
+def _node_delay(ctx, node, url, timeout_ms=4000):
+    q = urllib.parse.quote(node, safe="")
+    u = urllib.parse.quote(url, safe="")
+    try:
+        res = api(ctx, "GET", "/proxies/%s/delay?url=%s&timeout=%d" % (q, u, timeout_ms), timeout=10)
+        ms = res.get("delay")
+        return int(ms) if isinstance(ms, (int, float)) else None
+    except Exception:
+        return None
+
+
+def monitor_once(engine):
+    """节点日检：逐个测试纳管分组的成员节点，保存快照。"""
+    from concurrent.futures import ThreadPoolExecutor
+    ctx = controller_ctx(engine.cfg)
+    try:
+        proxies = api(ctx, "GET", "/proxies", timeout=10).get("proxies", {})
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    result = {"ts": int(time.time()), "groups": {}}
+    for g in engine.cfg.get("groups") or []:
+        members = ((proxies.get(g.get("group")) or {}).get("all")) or []
+        nodes = [n for n in members if n in proxies and proxies[n].get("type") in LEAF_TYPES]
+        if not nodes:
+            continue
+        url = g.get("verify_url") or "https://www.gstatic.com/generate_204"
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            vals = list(pool.map(lambda n: _node_delay(ctx, n, url), nodes))
+        ms = {n: v for n, v in zip(nodes, vals)}
+        ok = [n for n, v in ms.items() if v]
+        result["groups"][g["id"]] = {
+            "label": g.get("label"), "total": len(nodes), "ok": len(ok),
+            "failed": [n for n, v in ms.items() if not v], "ms": ms,
+        }
+        log("[日检] %s: %d/%d 可用" % (g.get("label"), len(ok), len(nodes)))
+    try:
+        _ensure_state_dir()
+        with open(NODE_HEALTH_FILE, "w", encoding="utf-8") as fh:
+            json.dump(result, fh, ensure_ascii=False)
+    except OSError:
+        pass
+    return result
+
+
+def node_monitor(engine):
+    time.sleep(90)
+    while True:
+        try:
+            if engine.cfg.get("monitor_enabled", True):
+                monitor_once(engine)
+        except Exception:
+            pass
+        try:
+            interval = max(3600, int(engine.cfg.get("monitor_interval", 21600)))
+        except Exception:
+            interval = 21600
+        time.sleep(interval)
+
+
+def load_monitor():
+    try:
+        with open(NODE_HEALTH_FILE, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {"ts": 0, "groups": {}}
 
 
 def build_runtime(engine):
@@ -5584,6 +5656,15 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
             return self._send(200, json.dumps({"ok": True, "apps": apps}, ensure_ascii=False))
+        if path == "/api/monitor":
+            data = load_monitor()
+            brief = {"ts": data.get("ts"), "groups": {}}
+            for gid, info in (data.get("groups") or {}).items():
+                brief["groups"][gid] = {
+                    "label": info.get("label"), "total": info.get("total"),
+                    "ok": info.get("ok"), "failed": info.get("failed"),
+                }
+            return self._send(200, json.dumps(brief, ensure_ascii=False))
         if path == "/api/routes/history":
             hist = load_routes_history(10)
             return self._send(200, json.dumps({
@@ -5808,6 +5889,12 @@ class Handler(BaseHTTPRequestHandler):
                                                   ensure_ascii=False))
             subprocess.run(["open", bundle], capture_output=True)
             return self._send(200, json.dumps({"ok": True}, ensure_ascii=False))
+        if path == "/api/monitor/run":
+            try:
+                return self._send(200, json.dumps(monitor_once(self.engine), ensure_ascii=False))
+            except Exception as exc:
+                return self._send(200, json.dumps({"ok": False, "error": str(exc)},
+                                                  ensure_ascii=False))
         if path == "/api/health/patrol":
             try:
                 fixed = patrol_once(self.engine)
@@ -6037,6 +6124,7 @@ def main(argv):
         threading.Thread(target=sub_poller, args=(engine,), daemon=True).start()
         threading.Thread(target=traffic_sampler, args=(engine,), daemon=True).start()
         threading.Thread(target=health_patrol, args=(engine,), daemon=True).start()
+        threading.Thread(target=node_monitor, args=(engine,), daemon=True).start()
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
