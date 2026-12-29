@@ -40,7 +40,7 @@ import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.0.17"
+VERSION = "3.0.18"
 
 BASE_DIR = os.path.expanduser("~/.config/autonode")
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
@@ -1677,6 +1677,59 @@ def load_monitor():
             return json.load(fh)
     except Exception:
         return {"ts": 0, "groups": {}}
+
+
+def pin_guard(engine):
+    """钉住节点失效保护：连续两次基础+目标探测都失败 → 解除钉住并切到可用节点。"""
+    time.sleep(30)
+    fails = {}
+    while not engine.stopped:
+        try:
+            time.sleep(75)
+            ctx = controller_ctx(engine.cfg)
+            proxies = api(ctx, "GET", "/proxies", timeout=10).get("proxies", {})
+            for g in list(engine.cfg.get("groups") or []):
+                pin = (g.get("pinned_node") or "").strip()
+                if not pin or not g.get("enabled", True):
+                    continue
+                grp = proxies.get(g.get("group")) or {}
+                members = grp.get("all") or []
+                if pin not in members:
+                    fails[g["id"]] = 0
+                    continue
+                ok1 = _node_delay(ctx, pin, "https://www.gstatic.com/generate_204")
+                ok2 = _node_delay(ctx, pin, g.get("verify_url") or "https://www.gstatic.com/generate_204")
+                if ok1 or ok2:
+                    fails[g["id"]] = 0
+                    continue
+                fails[g["id"]] = fails.get(g["id"], 0) + 1
+                if fails[g["id"]] < 2:
+                    continue
+                # 找可用替代节点
+                alt, alt_ms = None, None
+                for n in members:
+                    if n == pin or n not in proxies:
+                        continue
+                    ms = _node_delay(ctx, n, "https://www.gstatic.com/generate_204")
+                    if ms and (alt_ms is None or ms < alt_ms):
+                        alt, alt_ms = n, ms
+                if not alt:
+                    fails[g["id"]] = 0
+                    continue
+                try:
+                    api(ctx, "PUT", "/proxies/%s" % urllib.parse.quote(g["group"], safe=""),
+                        {"name": alt}, timeout=10)
+                    g["pinned_node"] = ""
+                    save_config(engine.cfg)
+                    fails[g["id"]] = 0
+                    msg = "钉住节点 %s 连续失效，已解除钉住并切到 %s (%s)" % (pin, alt, fmt_ms(alt_ms))
+                    log("[%s] %s" % (g.get("label"), msg))
+                    record_op("pin-guard", "failover", {"group": g.get("label"),
+                                                         "from": pin, "to": alt})
+                except Exception as exc:
+                    log("[%s] 钉住失效切换失败：%s" % (g.get("label"), exc))
+        except Exception:
+            pass
 
 
 def build_runtime(engine):
@@ -6125,6 +6178,7 @@ def main(argv):
         threading.Thread(target=traffic_sampler, args=(engine,), daemon=True).start()
         threading.Thread(target=health_patrol, args=(engine,), daemon=True).start()
         threading.Thread(target=node_monitor, args=(engine,), daemon=True).start()
+        threading.Thread(target=pin_guard, args=(engine,), daemon=True).start()
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
