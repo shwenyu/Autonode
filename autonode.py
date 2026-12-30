@@ -40,7 +40,7 @@ import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.0.18"
+VERSION = "3.0.19"
 
 BASE_DIR = os.path.expanduser("~/.config/autonode")
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
@@ -1680,7 +1680,8 @@ def load_monitor():
 
 
 def pin_guard(engine):
-    """钉住节点失效保护：连续两次基础+目标探测都失败 → 解除钉住并切到可用节点。"""
+    """钉住节点失效保护：失效时临时切到经过目标验证的备用节点，保留钉住并在 30 分钟后重试。"""
+    from concurrent.futures import ThreadPoolExecutor
     time.sleep(30)
     fails = {}
     while not engine.stopped:
@@ -1697,35 +1698,50 @@ def pin_guard(engine):
                 if pin not in members:
                     fails[g["id"]] = 0
                     continue
+                verify_url = g.get("verify_url") or "https://www.gstatic.com/generate_204"
                 ok1 = _node_delay(ctx, pin, "https://www.gstatic.com/generate_204")
-                ok2 = _node_delay(ctx, pin, g.get("verify_url") or "https://www.gstatic.com/generate_204")
+                ok2 = _node_delay(ctx, pin, verify_url)
+                runner = engine.group(g["id"])
                 if ok1 or ok2:
                     fails[g["id"]] = 0
+                    if runner is not None:
+                        runner.override_node = ""
+                        runner.override_until = 0.0
                     continue
                 fails[g["id"]] = fails.get(g["id"], 0) + 1
                 if fails[g["id"]] < 2:
                     continue
-                # 找可用替代节点
+                # 备用节点：优先能通过目标验证的，其次按延迟
+                cands = [m for m in members if m != pin and m in proxies
+                         and proxies[m].get("type") in LEAF_TYPES]
+                def probe(n):
+                    vms = _node_delay(ctx, n, verify_url)
+                    if not vms:
+                        return None
+                    gms = _node_delay(ctx, n, "https://www.gstatic.com/generate_204")
+                    return (n, vms, gms or 9999)
                 alt, alt_ms = None, None
-                for n in members:
-                    if n == pin or n not in proxies:
-                        continue
-                    ms = _node_delay(ctx, n, "https://www.gstatic.com/generate_204")
-                    if ms and (alt_ms is None or ms < alt_ms):
-                        alt, alt_ms = n, ms
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    for r in pool.map(probe, cands):
+                        if not r:
+                            continue
+                        if alt_ms is None or r[1] < alt_ms:
+                            alt, alt_ms = r[0], r[1]
                 if not alt:
                     fails[g["id"]] = 0
                     continue
                 try:
                     api(ctx, "PUT", "/proxies/%s" % urllib.parse.quote(g["group"], safe=""),
                         {"name": alt}, timeout=10)
-                    g["pinned_node"] = ""
-                    save_config(engine.cfg)
+                    if runner is not None:
+                        runner.override_node = alt
+                        runner.override_until = time.time() + 1800
                     fails[g["id"]] = 0
-                    msg = "钉住节点 %s 连续失效，已解除钉住并切到 %s (%s)" % (pin, alt, fmt_ms(alt_ms))
+                    msg = "钉住节点 %s 连续失效，临时切到备用 %s (%s)，30 分钟后重试" % (
+                        pin, alt, fmt_ms(alt_ms))
                     log("[%s] %s" % (g.get("label"), msg))
-                    record_op("pin-guard", "failover", {"group": g.get("label"),
-                                                         "from": pin, "to": alt})
+                    record_op("pin-guard", "temp-failover", {"group": g.get("label"),
+                                                             "from": pin, "to": alt})
                 except Exception as exc:
                     log("[%s] 钉住失效切换失败：%s" % (g.get("label"), exc))
         except Exception:
@@ -2672,8 +2688,18 @@ def run_group(engine, g, dry_run=False, runner=None):
     # 钉住且已在该节点：严格保持不变，即使目标验证临时失败也不切换
     _pin_strict = (g.get("pinned_node") or "").strip()
     if _pin_strict and current == _pin_strict:
+        if runner is not None:
+            runner.override_node = ""
+            runner.override_until = 0.0
         msg = "已钉住 %s，保持不变（不自动切换）" % _pin_strict
         res.update(action="keep", message=msg, best=_pin_strict, best_ms=current_ms)
+        log("[%s] %s" % (g["label"], msg))
+        return res
+    if (_pin_strict and runner is not None
+            and getattr(runner, "override_node", "") == current
+            and time.time() < getattr(runner, "override_until", 0.0)):
+        msg = "钉住节点 %s 暂不可用，临时使用备用 %s" % (_pin_strict, current)
+        res.update(action="keep", message=msg, best=current, best_ms=current_ms)
         log("[%s] %s" % (g["label"], msg))
         return res
 
@@ -2682,7 +2708,11 @@ def run_group(engine, g, dry_run=False, runner=None):
         return any(str(k).lower() in low
                    for k in (g.get("exclude_keywords") or []) if str(k).strip())
 
-    if flag == "current-good" and not _is_excluded(current):
+    _override_ok = bool(runner is not None and _pin_strict
+                        and getattr(runner, "override_node", "") == current
+                        and time.time() < getattr(runner, "override_until", 0.0))
+    if (flag == "current-good" and not _is_excluded(current)
+            and (not _pin_strict or current == _pin_strict or _override_ok)):
         cur_v = None
         for c in candidates:
             if c["name"] == current:
@@ -2956,6 +2986,8 @@ class Runner(object):
         self.next_at = time.time()
         self.hold_until = 0.0
         self.manual_epoch = 0
+        self.override_node = ""
+        self.override_until = 0.0
 
     def loop(self):
         while not self.engine.stopped:
