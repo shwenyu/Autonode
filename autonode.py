@@ -40,7 +40,7 @@ import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.0.19"
+VERSION = "3.0.20"
 
 BASE_DIR = os.path.expanduser("~/.config/autonode")
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
@@ -1715,18 +1715,25 @@ def pin_guard(engine):
                 cands = [m for m in members if m != pin and m in proxies
                          and proxies[m].get("type") in LEAF_TYPES]
                 def probe(n):
-                    vms = _node_delay(ctx, n, verify_url)
-                    if not vms:
+                    # 连续两次目标验证都通过才作为备用，避免选到时好时坏的节点
+                    v1 = _node_delay(ctx, n, verify_url)
+                    if not v1:
                         return None
-                    gms = _node_delay(ctx, n, "https://www.gstatic.com/generate_204")
-                    return (n, vms, gms or 9999)
+                    v2 = _node_delay(ctx, n, verify_url)
+                    if not v2:
+                        return None
+                    return (n, max(v1, v2))
                 alt, alt_ms = None, None
-                with ThreadPoolExecutor(max_workers=8) as pool:
-                    for r in pool.map(probe, cands):
-                        if not r:
-                            continue
-                        if alt_ms is None or r[1] < alt_ms:
-                            alt, alt_ms = r[0], r[1]
+                # 先只考虑 pro-*/直连-* 节点，lite-* 作为最后备选
+                for pool_nodes in ([c for c in cands if not c.startswith("lite-")], cands):
+                    with ThreadPoolExecutor(max_workers=8) as pool:
+                        for r in pool.map(probe, pool_nodes):
+                            if not r:
+                                continue
+                            if alt_ms is None or r[1] < alt_ms:
+                                alt, alt_ms = r[0], r[1]
+                    if alt:
+                        break
                 if not alt:
                     fails[g["id"]] = 0
                     continue
